@@ -148,10 +148,16 @@ jobs:
             const fs = require("node:fs"), crypto = require("node:crypto"), path = require("node:path");
             const [file, dir] = process.argv.slice(1);
             const expected = JSON.parse(fs.readFileSync(file, "utf8")).entitlements || {};
-            if (Object.keys(expected).length === 0) throw new Error("handoff.json names no entitlements.");
+            if (Object.keys(expected).length === 0) {
+              console.error("handoff.json names no entitlements.");
+              process.exit(1);
+            }
             for (const [name, digest] of Object.entries(expected)) {
               const actual = crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, name))).digest("hex");
-              if (actual !== digest) throw new Error(`${name} is ${actual}, but the handoff says ${digest}.`);
+              if (actual !== digest) {
+                console.error(`${name} is ${actual}, but the handoff says ${digest}.`);
+                process.exit(1);
+              }
             }
           ' "$HANDOFF/handoff.json" "$HANDOFF" || {
             echo "::error::The entitlements on the draft are not the ones the source commit declared."
