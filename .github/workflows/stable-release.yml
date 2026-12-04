@@ -395,7 +395,6 @@ jobs:
         run: |
           set -euo pipefail
           url="$PUBLIC_BASE/$TAG/Murrli.app.tar.gz"
-          public_latest="$PUBLIC_BASE/$TAG/latest.json"
           state="$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq '.isDraft')"
           if [ "$state" != "true" ]; then
             echo "::error::Release $TAG is not a draft, so this run has nothing to fill. A released version number is never reused."
@@ -409,11 +408,23 @@ jobs:
           gh release download "$TAG" --repo "$REPO" --dir "$checked" --pattern 'latest.json' --pattern 'Murrli.app.tar.gz'
           node scripts/verify-published-update.mjs --manifest "$checked/latest.json" --archive "$checked/Murrli.app.tar.gz" \
             --matches "$ARCHIVE" --pubkey expected-pubkey.txt --version "$VERSION" --expect-url "$url"
+          # The version is read again here, one step before the pointer moves. `prepare` decided this release was forward,
+          # but that decision is a whole build old and the handoff happens asynchronously: only this check stands between
+          # a draft and the manifest every installed copy resolves.
+          published=""
+          if manifest="$(curl -fsSL "$LATEST_MANIFEST")"; then
+            published="$(printf '%s' "$manifest" | node -e 'process.stdout.write(JSON.parse(require("node:fs").readFileSync(0, "utf8")).version)')"
+          fi
+          echo "The published stable build is ${published:-none}, and this run would add $VERSION."
+          node scripts/handoff-guard.mjs published --published "$published" --candidate "$VERSION"
           gh release edit "$TAG" --repo "$REPO" --draft=false --latest
-          if ! node scripts/verify-published-update.mjs --manifest-url "$public_latest" --pubkey expected-pubkey.txt \
+          # What a client actually resolves, not the tag's own asset: `releases/latest/download/latest.json` is the URL the
+          # installed app reads, so that is the one that has to answer with this release's manifest, naming this tag's
+          # archive. A release that fails here is withdrawn, which is why the check runs before anything else can.
+          if ! node scripts/verify-published-update.mjs --manifest-url "$LATEST_MANIFEST" --pubkey expected-pubkey.txt \
             --version "$VERSION" --expect-url "$url"; then
             gh release edit "$TAG" --repo "$REPO" --draft=true
-            echo "::error::The published release did not verify after it was revealed, so it was withdrawn to a draft and is no longer latest."
+            echo "::error::The client endpoint did not verify after the reveal, so the release was withdrawn to a draft and is no longer latest."
             exit 1
           fi
           for asset in Murrli-app-unsigned.zip handoff.json; do
