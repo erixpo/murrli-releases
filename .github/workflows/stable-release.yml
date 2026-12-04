@@ -1,31 +1,22 @@
 name: Stable release
 
-# Stable signing happens here, in the public repository clients download from. A required reviewer on a protected
-# environment — the thing that stops one account using the production updater key alone — is available on a public
-# repository and not on the plan the private source repository is on. The source repository builds the app and leaves it,
-# unsigned, on a draft release; this workflow never builds or installs anything. It runs from the default branch, which is
-# what `repository_dispatch` requires.
+# Stable signing happens here, in the public repository clients download from, because a required reviewer on a protected
+# environment is available on a public repository. The source repository builds the app, leaves it unsigned on a draft
+# release and dispatches; this workflow never builds or installs anything.
+#
+# What it trusts, and what it does not:
+#
+#   * Nothing a dispatch says. Every field is format-checked before it is used, and the provenance it claims is read back
+#     from the source repository's API instead: the run exists, it is the release workflow, it ran the tag that points at
+#     the commit, it succeeded, and the artifact it uploaded hashes to the dispatch's digest.
+#   * No code that can change under it. The digest of every script this workflow executes is written in this file, which a
+#     token with Contents write cannot edit (that needs the Workflows permission). A changed script fails the run before
+#     it is loaded, never during signing.
+#   * No approval before the cheap checks. The `check` job holds no secret and runs first; the approval request for
+#     `sign` only appears when the payload, the channel and the provenance chain have already held.
 on:
   repository_dispatch:
     types: [stable-release]
-  workflow_dispatch:
-    inputs:
-      version:
-        description: The version being released, X.Y.Z.
-        required: true
-      digest:
-        description: SHA-256 of the unsigned app zip the source repository uploaded.
-        required: true
-      engine_ref:
-        description: The engine commit the app was built with.
-        required: true
-      source_commit:
-        description: The source commit the app was built from.
-        required: true
-      source_run:
-        description: The source repository's run that handed this over.
-        required: false
-        default: ""
 
 permissions:
   contents: write
@@ -34,16 +25,133 @@ concurrency:
   group: stable-release
   cancel-in-progress: false
 
+env:
+  REPO: erixpo/murrli-releases
+  SOURCE_REPO: erixpo/murrli
+  PUBLIC_BASE: https://github.com/erixpo/murrli-releases/releases/download
+  # What an installed copy of the app resolves today, and therefore the version the channel has to beat.
+  LATEST_MANIFEST: https://github.com/erixpo/murrli-releases/releases/latest/download/latest.json
+
 jobs:
-  # The only job with the production key, and the only one behind the approval. Nothing here runs before a reviewer has
-  # allowed the deployment.
+  # No secret of any kind, and no approval: this job only proves the dispatch is well formed, the channel may move, and
+  # the run has not been spent. It fails long before anyone is asked to approve a signing run.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      tag: ${{ steps.validate.outputs.tag }}
+      digest: ${{ steps.validate.outputs.digest }}
+      engine_ref: ${{ steps.validate.outputs.engine_ref }}
+      source_commit: ${{ steps.validate.outputs.source_commit }}
+      source_run: ${{ steps.validate.outputs.source_run }}
+      run_id: ${{ steps.validate.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # Before anything else in either job: the code below is loaded, so its digest is checked against the one in this
+      # file. `scripts/*.mjs` is the complete list of what this workflow executes.
+      - name: Refuse to run code whose digest this file does not carry
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/scripts.sha256" <<'SUMS'
+          bd868c7e4b49ad1c3f2c28357b0a2b03b55fae7a6a477b824cd8f596154a58fa  scripts/cef-pane-macos.mjs
+          bb87cf00e500cf28ef2d8de253fbe728ed609237ab07abe4c3635f1979772b2a  scripts/check-app-version.mjs
+          20223ca9dbbc418bbdb84c1648801a87cd0eaf34818498d1393c663282355a08  scripts/handoff-guard.mjs
+          4cb5e2f98dab972eecd20ec85d68c3d1ab41ea49d085dbcaf2d1f39a22a48502  scripts/main-module.mjs
+          728800b97344ad3a7ff7ce6f656ef16fb555c6db233331c0af5469f5f967fc42  scripts/sign-macos-cef.mjs
+          99ec86e46b211d2783a98d42fa9c225199771a546f335b8858e0abb9cba1ac18  scripts/verify-published-update.mjs
+          9ebfeee52359145c560f7ebd8c6e3f5aa60e2937ebbcf25823f162a650ddf148  scripts/verify-updater-artifact.mjs
+          SUMS
+          shasum -a 256 -c "$RUNNER_TEMP/scripts.sha256"
+          if [ "$(ls scripts/*.mjs | wc -l | tr -d ' ')" != "7" ]; then
+            echo "::error::scripts/ holds more modules than this file pins; refusing to run from a directory that grew one."
+            exit 1
+          fi
+      # The payload is read as JSON into an environment variable, never interpolated into this script, so a value
+      # carrying shell syntax cannot become part of the program. The validator then writes back only fields it has
+      # matched against a strict shape, and those are what the rest of the run uses.
+      - name: Validate the dispatch payload
+        id: validate
+        env:
+          PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+        run: |
+          set -euo pipefail
+          node scripts/handoff-guard.mjs validate --payload-json "$PAYLOAD" > "$RUNNER_TEMP/handoff.env"
+          tee -a "$GITHUB_ENV" < "$RUNNER_TEMP/handoff.env"
+          {
+            echo "version=$(sed -n 's/^HANDOFF_VERSION=//p' "$RUNNER_TEMP/handoff.env")"
+            echo "tag=$(sed -n 's/^HANDOFF_TAG=//p' "$RUNNER_TEMP/handoff.env")"
+            echo "digest=$(sed -n 's/^HANDOFF_DIGEST=//p' "$RUNNER_TEMP/handoff.env")"
+            echo "engine_ref=$(sed -n 's/^HANDOFF_ENGINE_REF=//p' "$RUNNER_TEMP/handoff.env")"
+            echo "source_commit=$(sed -n 's/^HANDOFF_SOURCE_COMMIT=//p' "$RUNNER_TEMP/handoff.env")"
+            echo "source_run=$(sed -n 's/^HANDOFF_SOURCE_RUN=//p' "$RUNNER_TEMP/handoff.env")"
+            echo "run_id=$(sed -n 's/^HANDOFF_RUN_ID=//p' "$RUNNER_TEMP/handoff.env")"
+          } >> "$GITHUB_OUTPUT"
+      # The draft is the source repository's statement of intent: it must be a draft, it must carry the two handoff
+      # assets, and its notes must name the run, which is also how a replayed run is recognised later.
+      - name: Check the draft this run would fill
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$HANDOFF_TAG" --repo "$REPO" --json isDraft,body,assets > "$RUNNER_TEMP/draft.json"
+          node -e '
+            const fs = require("node:fs");
+            const [file, tag, sourceRun] = process.argv.slice(1);
+            const draft = JSON.parse(fs.readFileSync(file, "utf8"));
+            const problems = [];
+            if (draft.isDraft !== true) problems.push(`release ${tag} is not a draft, so there is nothing to fill (a version number is never reused)`);
+            if (typeof draft.body !== "string" || !draft.body.includes(sourceRun)) {
+              problems.push(`the draft for ${tag} does not name ${sourceRun}, so it was not created by that run`);
+            }
+            for (const name of ["Murrli-app-unsigned.zip", "handoff.json"]) {
+              if (!(draft.assets ?? []).some((asset) => asset.name === name)) problems.push(`the draft for ${tag} has no ${name}`);
+            }
+            if (problems.length > 0) {
+              for (const problem of problems) console.error(`::error::${problem}.`);
+              process.exit(1);
+            }
+          ' "$RUNNER_TEMP/draft.json" "$HANDOFF_TAG" "$HANDOFF_SOURCE_RUN"
+      # A stable version only ever moves forward. The published manifest is what an installed copy resolves, so it is the
+      # thing compared against, not a tag list.
+      - name: Check the channel may move to this version
+        run: |
+          set -euo pipefail
+          published=""
+          if manifest="$(curl -fsSL "$LATEST_MANIFEST")"; then
+            published="$(printf '%s' "$manifest" | node -e 'process.stdout.write(JSON.parse(require("node:fs").readFileSync(0, "utf8")).version)')"
+          fi
+          echo "The published stable build is ${published:-none}."
+          node scripts/handoff-guard.mjs published --published "$published" --candidate "$HANDOFF_VERSION"
+      # A run is spent once a release it produced is published, whatever the version says.
+      - name: Refuse a replayed run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "/repos/$REPO/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          node scripts/handoff-guard.mjs replay --releases "$RUNNER_TEMP/releases.json" --source-run "$HANDOFF_SOURCE_RUN"
+
+  # The only job with the production key, and the only one behind the approval. It signs what the source repository's
+  # run demonstrably built, and nothing else.
   sign:
+    needs: check
     runs-on: macos-15
     timeout-minutes: 90
     environment: release-stable
     env:
-      REPO: erixpo/murrli-releases
-      PUBLIC_BASE: https://github.com/erixpo/murrli-releases/releases/download
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+      DIGEST: ${{ needs.check.outputs.digest }}
+      ENGINE_REF: ${{ needs.check.outputs.engine_ref }}
+      SOURCE_COMMIT: ${{ needs.check.outputs.source_commit }}
+      SOURCE_RUN: ${{ needs.check.outputs.source_run }}
+      RUN_ID: ${{ needs.check.outputs.run_id }}
       # The signer is a released binary, checked against the digest of the published asset before the key is used.
       SIGNER_URL: https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.12.4/cargo-tauri-aarch64-apple-darwin.zip
       SIGNER_SHA256: f71a34ada728ca2d1a51c28d6d21639e1e080898ec69ec8d49c5da3b7e8bc1be
@@ -52,38 +160,111 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      # A dispatch names what it wants signed; the fields are the ones the source repository's handoff wrote. A manual
-      # dispatch passes them as inputs instead.
-      - name: Read what to sign
+      # The same digests as the check job, from the same file: this job executes scripts too, and a token with Contents
+      # write could have changed them between the two jobs.
+      - name: Refuse to run code whose digest this file does not carry
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/scripts.sha256" <<'SUMS'
+          bd868c7e4b49ad1c3f2c28357b0a2b03b55fae7a6a477b824cd8f596154a58fa  scripts/cef-pane-macos.mjs
+          bb87cf00e500cf28ef2d8de253fbe728ed609237ab07abe4c3635f1979772b2a  scripts/check-app-version.mjs
+          20223ca9dbbc418bbdb84c1648801a87cd0eaf34818498d1393c663282355a08  scripts/handoff-guard.mjs
+          4cb5e2f98dab972eecd20ec85d68c3d1ab41ea49d085dbcaf2d1f39a22a48502  scripts/main-module.mjs
+          728800b97344ad3a7ff7ce6f656ef16fb555c6db233331c0af5469f5f967fc42  scripts/sign-macos-cef.mjs
+          99ec86e46b211d2783a98d42fa9c225199771a546f335b8858e0abb9cba1ac18  scripts/verify-published-update.mjs
+          9ebfeee52359145c560f7ebd8c6e3f5aa60e2937ebbcf25823f162a650ddf148  scripts/verify-updater-artifact.mjs
+          SUMS
+          shasum -a 256 -c "$RUNNER_TEMP/scripts.sha256"
+          if [ "$(ls scripts/*.mjs | wc -l | tr -d ' ')" != "7" ]; then
+            echo "::error::scripts/ holds more modules than this file pins; refusing to run from a directory that grew one."
+            exit 1
+          fi
+      # The values arrived from the check job, but they are re-read against the same shapes here rather than trusted
+      # because another job produced them.
+      - name: Re-read the handoff values
+        run: |
+          set -euo pipefail
+          node scripts/handoff-guard.mjs values --version "$VERSION" --tag "$TAG" --digest "$DIGEST" \
+            --engine-ref "$ENGINE_REF" --source-commit "$SOURCE_COMMIT" --source-run "$SOURCE_RUN" --source-repo "$SOURCE_REPO"
+      # Provenance is read from the source repository, with a token that can only read it. Nothing here is a claim the
+      # dispatch makes about itself.
+      - name: Prove the handoff came from a successful release run of the tagged commit
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "/repos/$SOURCE_REPO/actions/runs/$RUN_ID" > "$RUNNER_TEMP/run.json"
+          gh api "/repos/$SOURCE_REPO/git/ref/tags/$TAG" > "$RUNNER_TEMP/ref.json"
+          node scripts/handoff-guard.mjs run --run "$RUNNER_TEMP/run.json" --tag "$TAG" --commit "$SOURCE_COMMIT" --run-id "$RUN_ID"
+          # An annotated tag names a tag object, which names the commit.
+          if [ "$(node -p 'require(process.argv[1]).object.type' "$RUNNER_TEMP/ref.json")" = "tag" ]; then
+            tag_sha="$(node -p 'require(process.argv[1]).object.sha' "$RUNNER_TEMP/ref.json")"
+            gh api "/repos/$SOURCE_REPO/git/tags/$tag_sha" > "$RUNNER_TEMP/tag-object.json"
+            node scripts/handoff-guard.mjs tag --ref "$RUNNER_TEMP/ref.json" --tag-object "$RUNNER_TEMP/tag-object.json" \
+              --tag "$TAG" --commit "$SOURCE_COMMIT"
+          else
+            node scripts/handoff-guard.mjs tag --ref "$RUNNER_TEMP/ref.json" --tag "$TAG" --commit "$SOURCE_COMMIT"
+          fi
+          # The engine the app links against is the pin in the commit being released, not one the handoff chose.
+          pin="$(gh api "/repos/$SOURCE_REPO/contents/.github/engine-ref?ref=$SOURCE_COMMIT" --jq .content | base64 --decode | tr -d '[:space:]')"
+          if [ "$pin" != "$ENGINE_REF" ]; then
+            echo "::error::The commit pins engine $pin, but the handoff names $ENGINE_REF."
+            exit 1
+          fi
+          # The Developer ID entitlements come from that commit as well, so the app is never signed with a copy that
+          # could have drifted or been replaced.
+          mkdir -p "$RUNNER_TEMP/signing/apps/desktop/src-tauri"
+          for plist in Entitlements.plist Entitlements.cef-jit.plist Entitlements.cef-utility.plist; do
+            gh api "/repos/$SOURCE_REPO/contents/apps/desktop/src-tauri/$plist?ref=$SOURCE_COMMIT" --jq .content | base64 --decode \
+              > "$RUNNER_TEMP/signing/apps/desktop/src-tauri/$plist"
+            test -s "$RUNNER_TEMP/signing/apps/desktop/src-tauri/$plist"
+          done
+      # The bytes must be the ones that run produced: the artifact list is read from the run, the artifact is downloaded
+      # with a read token, and the app zip inside it is hashed. An attacker with write access to this repository can add
+      # anything to the draft, but cannot make the source repository's API return their bytes.
+      - name: Prove the artifact is the one that run uploaded, and hashes to the digest
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api "/repos/$SOURCE_REPO/actions/runs/$RUN_ID/artifacts" > "$RUNNER_TEMP/artifacts.json"
+          artifact_id="$(node scripts/handoff-guard.mjs artifacts --artifacts "$RUNNER_TEMP/artifacts.json" --run-id "$RUN_ID")"
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$SOURCE_REPO/actions/artifacts/$artifact_id/zip" -o "$RUNNER_TEMP/artifact.zip"
+          ditto -x -k "$RUNNER_TEMP/artifact.zip" "$RUNNER_TEMP/artifact"
+          built="$RUNNER_TEMP/artifact/Murrli-app.zip"
+          test -f "$built"
+          actual="$(shasum -a 256 "$built" | awk '{print $1}')"
+          if [ "$actual" != "$DIGEST" ]; then
+            echo "::error::The run's app zip is $actual, but the handoff names $DIGEST."
+            exit 1
+          fi
+          echo "ARTIFACT=$built" >> "$GITHUB_ENV"
+      # A draft in this repository can be rewritten by the same token the source repository holds, so its copy is not
+      # trusted until it is compared with the artifact above.
+      - name: Fetch the draft and prove it carries the run's bytes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          payload_version="${{ github.event.client_payload.version || inputs.version }}"
-          payload_digest="${{ github.event.client_payload.digest || inputs.digest }}"
-          payload_engine="${{ github.event.client_payload.engine_ref || inputs.engine_ref }}"
-          payload_commit="${{ github.event.client_payload.source_commit || inputs.source_commit }}"
-          payload_run="${{ github.event.client_payload.source_run || inputs.source_run }}"
-          if ! [[ "$payload_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::version must be X.Y.Z; got ${payload_version:-nothing}."
+          : "${ARTIFACT:?the artifact step must run first}"
+          dir="$RUNNER_TEMP/handoff"
+          mkdir -p "$dir"
+          gh release download "$TAG" --repo "$REPO" --dir "$dir" --pattern 'Murrli-app-unsigned.zip' --pattern 'handoff.json'
+          test -f "$dir/Murrli-app-unsigned.zip"
+          cmp "$dir/Murrli-app-unsigned.zip" "$ARTIFACT"
+          node scripts/handoff-guard.mjs handoff --handoff "$dir/handoff.json" --version "$VERSION" --tag "$TAG" \
+            --digest "$DIGEST" --engine-ref "$ENGINE_REF" --source-commit "$SOURCE_COMMIT" --source-run "$SOURCE_RUN" \
+            --source-repo "$SOURCE_REPO"
+          ditto -x -k "$dir/Murrli-app-unsigned.zip" "$RUNNER_TEMP/app"
+          test -d "$RUNNER_TEMP/app/Murrli.app"
+          # The version the app reports, before a signature exists.
+          actual_version="$(plutil -extract CFBundleShortVersionString raw -o - "$RUNNER_TEMP/app/Murrli.app/Contents/Info.plist")"
+          if [ "$actual_version" != "$VERSION" ]; then
+            echo "::error::The app reports version $actual_version, but this run publishes $VERSION."
             exit 1
           fi
-          if ! [[ "$payload_digest" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::error::digest must be a lowercase SHA-256; got ${payload_digest:-nothing}."
-            exit 1
-          fi
-          if ! [[ "$payload_engine" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::engine_ref must be a full commit SHA; got ${payload_engine:-nothing}."
-            exit 1
-          fi
-          {
-            echo "VERSION=$payload_version"
-            echo "DIGEST=$payload_digest"
-            echo "ENGINE_REF=$payload_engine"
-            echo "SOURCE_COMMIT=$payload_commit"
-            echo "SOURCE_RUN=$payload_run"
-          } >> "$GITHUB_ENV"
-          echo "Signing $payload_version from ${payload_run:-a manual dispatch}." >> "$GITHUB_STEP_SUMMARY"
+          echo "The draft carries the app zip of $DIGEST at version $VERSION, from $SOURCE_RUN."
       - name: Check the signing secrets
         env:
           UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -107,73 +288,7 @@ jobs:
             echo "::error::TAURI_SIGNING_PRIVATE_KEY is encrypted, but TAURI_SIGNING_PRIVATE_KEY_PASSWORD is empty."
             exit 1
           fi
-      # What the source repository left behind: the unsigned app and the facts it was built with. Both come from the draft,
-      # so this job reads exactly the bytes that were built, and the digest is what ties them to the dispatch.
-      - name: Fetch the unsigned app from the draft
-        run: |
-          set -euo pipefail
-          dir="$RUNNER_TEMP/handoff"
-          mkdir -p "$dir"
-          gh release download "v$VERSION" --repo "$REPO" --dir "$dir" \
-            --pattern 'Murrli-app-unsigned.zip' --pattern 'handoff.json' --pattern '*.plist'
-          test -f "$dir/Murrli-app-unsigned.zip"
-          test -f "$dir/handoff.json"
-          echo "HANDOFF=$dir" >> "$GITHUB_ENV"
-      - name: Verify the handoff before anything is signed
-        run: |
-          set -euo pipefail
-          actual="$(shasum -a 256 "$HANDOFF/Murrli-app-unsigned.zip" | awk '{print $1}')"
-          if [ "$actual" != "$DIGEST" ]; then
-            echo "::error::The draft holds an app zip of $actual, but this run was asked to sign $DIGEST."
-            exit 1
-          fi
-          # handoff.json travels with the asset; it must describe the same release the dispatch named.
-          node -e '
-            const fs = require("node:fs");
-            const [file, version, digest, engine] = process.argv.slice(1);
-            const handoff = JSON.parse(fs.readFileSync(file, "utf8"));
-            const wrong = [["version", version], ["digest", digest], ["engineRef", engine]]
-              .filter(([name, expected]) => handoff[name] !== expected);
-            if (wrong.length > 0) {
-              for (const [name, expected] of wrong) console.error(`handoff.json says ${name} is ${handoff[name]}, not ${expected}.`);
-              process.exit(1);
-            }
-          ' "$HANDOFF/handoff.json" "$VERSION" "$DIGEST" "$ENGINE_REF" || {
-            echo "::error::handoff.json does not describe the release this run was asked to sign."
-            exit 1
-          }
-          # The entitlements travel with the handoff, so the app is signed with the ones its own commit declares rather
-          # than a second copy kept here that could drift.
-          node -e '
-            const fs = require("node:fs"), crypto = require("node:crypto"), path = require("node:path");
-            const [file, dir] = process.argv.slice(1);
-            const expected = JSON.parse(fs.readFileSync(file, "utf8")).entitlements || {};
-            if (Object.keys(expected).length === 0) {
-              console.error("handoff.json names no entitlements.");
-              process.exit(1);
-            }
-            for (const [name, digest] of Object.entries(expected)) {
-              const actual = crypto.createHash("sha256").update(fs.readFileSync(path.join(dir, name))).digest("hex");
-              if (actual !== digest) {
-                console.error(`${name} is ${actual}, but the handoff says ${digest}.`);
-                process.exit(1);
-              }
-            }
-          ' "$HANDOFF/handoff.json" "$HANDOFF" || {
-            echo "::error::The entitlements on the draft are not the ones the source commit declared."
-            exit 1
-          }
-          ditto -x -k "$HANDOFF/Murrli-app-unsigned.zip" "$RUNNER_TEMP/app"
-          test -d "$RUNNER_TEMP/app/Murrli.app"
-          # The version the app reports, and the updater key it carries, both before a signature exists.
-          actual_version="$(plutil -extract CFBundleShortVersionString raw -o - "$RUNNER_TEMP/app/Murrli.app/Contents/Info.plist")"
-          if [ "$actual_version" != "$VERSION" ]; then
-            echo "::error::The app reports version $actual_version, but this run publishes $VERSION."
-            exit 1
-          fi
-          echo "The handoff is the app zip of $DIGEST at version $VERSION."
-      # The key the manifest is signed with, and the key the app in this build verifies with, must be the same one. The
-      # public half is committed here rather than passed in a dispatch: a dispatch must not be able to choose it.
+      # The committed public key the app carries is what the manifest must verify against.
       - name: Read the committed updater key
         run: |
           set -euo pipefail
@@ -214,13 +329,10 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
-          # The helper resolves its entitlement files as ../apps/desktop/src-tauri/, so it is laid out that way; the files
-          # in it are this repository's scripts plus the plists checked above.
-          signing="$RUNNER_TEMP/signing"
-          mkdir -p "$signing/scripts" "$signing/apps/desktop/src-tauri"
-          cp scripts/*.mjs "$signing/scripts/"
-          cp "$HANDOFF/"*.plist "$signing/apps/desktop/src-tauri/"
-          node "$signing/scripts/sign-macos-cef.mjs" "$RUNNER_TEMP/app/Murrli.app"
+          # The helper resolves its entitlement files as ../apps/desktop/src-tauri/, so the verified scripts are laid out
+          # the way the source repository has them, next to the plists read from the released commit.
+          cp scripts/*.mjs "$RUNNER_TEMP/signing/scripts/"
+          node "$RUNNER_TEMP/signing/scripts/sign-macos-cef.mjs" "$RUNNER_TEMP/app/Murrli.app"
       - name: Notarise, staple and verify
         env:
           API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
@@ -274,7 +386,7 @@ jobs:
             };
             fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n");
           ' "$RUNNER_TEMP/latest.json" "$VERSION" \
-            "$PUBLIC_BASE/v$VERSION/Murrli.app.tar.gz" \
+            "$PUBLIC_BASE/$TAG/Murrli.app.tar.gz" \
             "$(cat "$ARCHIVE.sig")" \
             "Murrli v$VERSION, engine $ENGINE_REF"
       - name: Publish, verify, reveal, verify again
@@ -282,31 +394,30 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="v$VERSION"
-          url="$PUBLIC_BASE/$tag/Murrli.app.tar.gz"
-          public_latest="$PUBLIC_BASE/$tag/latest.json"
-          state="$(gh release view "$tag" --repo "$REPO" --json isDraft --jq '.isDraft' 2>/dev/null || true)"
+          url="$PUBLIC_BASE/$TAG/Murrli.app.tar.gz"
+          public_latest="$PUBLIC_BASE/$TAG/latest.json"
+          state="$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq '.isDraft')"
           if [ "$state" != "true" ]; then
-            echo "::error::Release $tag is not a draft, so this run has nothing to fill. A released version number is never reused."
+            echo "::error::Release $TAG is not a draft, so this run has nothing to fill. A released version number is never reused."
             exit 1
           fi
           # The signed bytes replace the unsigned ones in the same draft; the handoff assets are removed once published.
-          gh release upload "$tag" --repo "$REPO" --clobber "$ARCHIVE" "$ARCHIVE.sig" "$RUNNER_TEMP/Murrli-macos-arm64-cef.zip" "$RUNNER_TEMP/latest.json"
+          gh release upload "$TAG" --repo "$REPO" --clobber "$ARCHIVE" "$ARCHIVE.sig" "$RUNNER_TEMP/Murrli-macos-arm64-cef.zip" "$RUNNER_TEMP/latest.json"
           # Read back what the draft now holds: the archive's digest, its signature over the downloaded bytes, and the
           # version both the signature and the app inside bind.
           checked="$(mktemp -d)"
-          gh release download "$tag" --repo "$REPO" --dir "$checked" --pattern 'latest.json' --pattern 'Murrli.app.tar.gz'
+          gh release download "$TAG" --repo "$REPO" --dir "$checked" --pattern 'latest.json' --pattern 'Murrli.app.tar.gz'
           node scripts/verify-published-update.mjs --manifest "$checked/latest.json" --archive "$checked/Murrli.app.tar.gz" \
             --matches "$ARCHIVE" --pubkey expected-pubkey.txt --version "$VERSION" --expect-url "$url"
-          gh release edit "$tag" --repo "$REPO" --draft=false --latest
+          gh release edit "$TAG" --repo "$REPO" --draft=false --latest
           if ! node scripts/verify-published-update.mjs --manifest-url "$public_latest" --pubkey expected-pubkey.txt \
             --version "$VERSION" --expect-url "$url"; then
-            gh release edit "$tag" --repo "$REPO" --draft=true
+            gh release edit "$TAG" --repo "$REPO" --draft=true
             echo "::error::The published release did not verify after it was revealed, so it was withdrawn to a draft and is no longer latest."
             exit 1
           fi
-          for asset in Murrli-app-unsigned.zip handoff.json Entitlements.plist Entitlements.cef-jit.plist Entitlements.cef-utility.plist; do
-            gh release delete-asset "$tag" --repo "$REPO" --yes "$asset" || true
+          for asset in Murrli-app-unsigned.zip handoff.json; do
+            gh release delete-asset "$TAG" --repo "$REPO" --yes "$asset" || true
           done
       - name: Remove signing credentials
         if: always()
